@@ -283,8 +283,9 @@ window.__ModuleLoader__.load({
     function elementVisible(element) {
       try {
         if (!element || !element.isConnected) return false
+        if (element.closest('[hidden], [data-turn-process-hidden]')) return false
         if (typeof element.checkVisibility === 'function') {
-          if (!element.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false
+          if (!element.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false
         }
         const rect = element.getBoundingClientRect()
         return rect.width > 0 || rect.height > 0
@@ -327,6 +328,20 @@ window.__ModuleLoader__.load({
       return [...scope.querySelectorAll('button[aria-label]')]
     }
 
+    function allRailMarkButtons(root) {
+      const scope = root || visibleChatRoot()
+      if (!scope) return []
+      const navMarks = [...scope.querySelectorAll('nav button[data-index][aria-label]')]
+      if (navMarks.length) return navMarks
+      return [...scope.querySelectorAll('button[data-index][aria-label]')]
+    }
+
+    function railTurnNumber(button) {
+      const label = button.getAttribute('aria-label') || ''
+      const match = label.match(/\d+/)
+      return match ? Number(match[0]) : null
+    }
+
     function railScroller(button) {
       let element = button && button.parentElement
       while (element && element !== document.body) {
@@ -350,9 +365,11 @@ window.__ModuleLoader__.load({
     async function findTurnJumpButtonAsync(turn) {
       const direct = findTurnJumpButton(turn)
       if (direct) return direct
-      const any = allTurnButtons().find(
-        (button) => /(跳转|jump)/i.test(button.getAttribute('aria-label') || '') && /(轮|turn)/i.test(button.getAttribute('aria-label') || ''),
-      )
+      const any =
+        allRailMarkButtons().find((button) => elementVisible(button)) ||
+        allTurnButtons().find(
+          (button) => /(跳转|jump)/i.test(button.getAttribute('aria-label') || '') && /(轮|turn)/i.test(button.getAttribute('aria-label') || ''),
+        )
       if (!any) return null
       const scroller = railScroller(any)
       if (!scroller) return null
@@ -375,6 +392,11 @@ window.__ModuleLoader__.load({
 
     function findTurnJumpButton(turn) {
       const number = Number(turn)
+      for (const button of allRailMarkButtons()) {
+        if (railTurnNumber(button) !== number) continue
+        if (!elementVisible(button)) continue
+        return button
+      }
       for (const button of allTurnButtons()) {
         const label = button.getAttribute('aria-label') || ''
         if (!/(跳转|jump)/i.test(label)) continue
@@ -613,23 +635,42 @@ window.__ModuleLoader__.load({
       return ''
     }
 
-    function currentSessionId(clientCtx, views) {
+    function sessionsSnapshot(clientCtx, views) {
       try {
-        const sessions = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : undefined
+        const service = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : undefined
         const snapshot =
           views && Object.prototype.hasOwnProperty.call(views, 'sessions')
             ? views.sessions
-            : sessions && sessions.list && typeof sessions.list.getSnapshot === 'function'
-              ? sessions.list.getSnapshot()
+            : service && service.list && typeof service.list.getSnapshot === 'function'
+              ? service.list.getSnapshot()
               : null
+        return { service: service || null, snapshot }
+      } catch {
+        return { service: null, snapshot: null }
+      }
+    }
+
+    function currentSessionId(clientCtx, views) {
+      try {
+        const { snapshot } = sessionsSnapshot(clientCtx, views)
         if (!snapshot || !snapshot.byId) return ''
-        for (const row of Object.values(snapshot.byId)) {
-          if (row && row.retainedBy && (row.retainedBy.mainView || 0) > 0) return row.sessionId || ''
+        for (const [key, row] of Object.entries(snapshot.byId)) {
+          if (row && row.retainedBy && (row.retainedBy.mainView || 0) > 0) {
+            return row.id || row.sessionId || key || ''
+          }
         }
       } catch {
         // unknown selection
       }
       return ''
+    }
+
+    function isClientSessionListed(clientCtx, views, sessionId) {
+      const { snapshot } = sessionsSnapshot(clientCtx, views)
+      if (!snapshot || !sessionId) return false
+      if (snapshot.byId && Object.prototype.hasOwnProperty.call(snapshot.byId, sessionId)) return true
+      if (Array.isArray(snapshot.ids) && snapshot.ids.includes(sessionId)) return true
+      return false
     }
 
     function archivedSessionIds(clientCtx, views) {
@@ -752,27 +793,35 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Collapsed disclosures relevant to the clicked source: the inner rows of
-     * that kind first (tool cards / reasoning bodies), and only when none are
-     * mounted yet, the enclosing process-group headers that reveal them.
+     * Collapsed disclosures relevant to the clicked source: inner rows of that
+     * kind first (tool cards / reasoning bodies), then DSH 0.4+ turn-process
+     * headers (`[data-turn-process]`), and finally step-process group headers.
      */
-    function disclosureCandidates(rows, kind) {
+    function disclosureCandidates(rows, kind, attempted) {
       const innerSelector =
         kind === 'reasoning' ? '[data-variant="think"]' : kind === 'tool' || kind === 'tool-result' ? '[data-tool]' : ''
       const inner = []
-      const outer = []
+      const turnLevel = []
+      const groupLevel = []
       for (const row of rows) {
         for (const element of row.querySelectorAll('[aria-expanded="false"]')) {
           if (!(element instanceof HTMLElement)) continue
+          if (attempted && attempted.has(element)) continue
           if (element.getAttribute('aria-haspopup')) continue
+          if (element.hasAttribute('disabled')) continue
           if (!elementVisible(element)) continue
           const inTool = element.closest('[data-tool]')
           const inReasoning = element.closest('[data-variant="think"]')
           if (innerSelector && element.closest(innerSelector)) inner.push(element)
-          else if (!inTool && !inReasoning) outer.push(element)
+          else if (!inTool && !inReasoning) {
+            if (element.hasAttribute('data-turn-process')) turnLevel.push(element)
+            else groupLevel.push(element)
+          }
         }
       }
-      return inner.length ? inner : outer
+      if (inner.length) return inner
+      if (turnLevel.length) return turnLevel
+      return groupLevel
     }
 
     async function focusTurnAndHighlight(turn, query, expectedTitle, options = {}) {
@@ -789,6 +838,7 @@ window.__ModuleLoader__.load({
       if (jump) {
         try {
           jump.click()
+          if (typeof jump.blur === 'function') jump.blur()
         } catch {
           // fall through to whatever the turn already exposes
         }
@@ -805,6 +855,7 @@ window.__ModuleLoader__.load({
         if (retry) {
           try {
             retry.click()
+            if (typeof retry.blur === 'function') retry.blur()
           } catch {
             // retry is best effort
           }
@@ -828,40 +879,51 @@ window.__ModuleLoader__.load({
 
       let expanded = 0
       let ranges = matchRanges(scopeRowsFor(rows, kind), query)
+      let formulaEls = ranges.length ? [] : formulaHits(scopeRowsFor(rows, kind), query)
 
-      // Tool and reasoning hits start collapsed. Expand one disclosure at a time,
-      // scanning only the clicked hit's own row kind after each click, and stop
-      // at the first match instead of expanding the whole turn.
-      const needsExpand = kind === 'tool' || kind === 'tool-result' || kind === 'reasoning'
-      if (needsExpand && !ranges.length) {
+      // DSH 0.4+ folds settled intermediate steps (mid-turn assistant messages,
+      // step-process groups, tool rows, and reasoning rows) behind turn-level and
+      // group-level disclosures. Expand one disclosure at a time and stop at the
+      // first visible match instead of expanding the whole turn.
+      const needsExpand =
+        kind === 'tool' ||
+        kind === 'tool-result' ||
+        kind === 'reasoning' ||
+        kind === 'assistant' ||
+        kind === ''
+      if (needsExpand && !ranges.length && !formulaEls.length) {
         const attempted = new Set()
         const deadline = Date.now() + 6000
         while (Date.now() < deadline && expanded < 30) {
-          const candidates = disclosureCandidates(turnRows(number), kind).filter((element) => !attempted.has(element))
+          const candidates = disclosureCandidates(turnRows(number), kind, attempted)
           if (!candidates.length) break
           let clicked = false
           for (const candidate of candidates) {
             attempted.add(candidate)
             expanded += 1
             clicked = true
+            const isOuter =
+              candidate.hasAttribute('data-turn-process') || Boolean(candidate.closest('[data-step-process]'))
             try {
               candidate.click()
+              if (typeof candidate.blur === 'function') candidate.blur()
             } catch {
               // a stale disclosure is skipped
             }
-            await sleepMs(70)
+            await sleepMs(isOuter ? 110 : 70)
             const fresh = turnRows(number)
             const scope = scopeRowsFor(fresh, kind)
             ranges = matchRanges(scope, query)
             if (ranges.length) break
-            if (formulaHits(scope, query).length) break
+            formulaEls = formulaHits(scope, query)
+            if (formulaEls.length) break
+            if (isOuter) break
             if (expanded >= 30 || Date.now() > deadline) break
           }
-          if (ranges.length || !clicked) break
+          if (ranges.length || formulaEls.length || !clicked) break
         }
       }
-      let formulaEls = []
-      if (!ranges.length) {
+      if (!ranges.length && !formulaEls.length) {
         // Markdown-rendered math (`t_k` → KaTeX) has no literal text node for the
         // raw source, so match the TeX annotation and mark the formula element.
         formulaEls = formulaHits(scopeRowsFor(turnRows(number), kind), query)
@@ -1286,7 +1348,8 @@ body[data-ds-dark-theme] ::highlight(dsh-session-search-hit) {
             return
           }
           const workspaceId = workspaceIdForSession(ctx, views, item.sessionId)
-          if (!workspaceId) {
+          const listedSession = isClientSessionListed(ctx, views, item.sessionId)
+          if (!workspaceId && !listedSession) {
             notifyToast(copy().jumpNoWorkspace, 'warn')
             setJumpNote(copy().jumpNoWorkspace)
             return
@@ -1294,11 +1357,13 @@ body[data-ds-dark-theme] ::highlight(dsh-session-search-hit) {
           void (async () => {
             try {
               const { service: workspaceService } = workspaceSnapshot(ctx, views)
-              const currentWorkspace = workspaceIdForSession(ctx, views, currentSessionId(ctx, views))
-              const sameWorkspace = Boolean(currentWorkspace) && currentWorkspace === workspaceId
-              if (!sameWorkspace && workspaceService && typeof workspaceService.openWorkspace === 'function') {
-                // Cross-workspace hits need their workspace connected first;
-                // opening the session alone falls back to the workspace picker.
+              const activeSession = currentSessionId(ctx, views)
+              const currentWorkspace = activeSession ? workspaceIdForSession(ctx, views, activeSession) : ''
+              const sameWorkspace = Boolean(workspaceId) && Boolean(currentWorkspace) && currentWorkspace === workspaceId
+              const switchingSession = !activeSession || activeSession !== item.sessionId
+              if (workspaceId && !sameWorkspace && workspaceService && typeof workspaceService.openWorkspace === 'function') {
+                // Legacy DSH 0.2 cross-workspace hits needed their workspace connected
+                // first; DSH 0.4+ opens cross-workspace and ungrouped sessions directly.
                 await Promise.race([workspaceService.openWorkspace(workspaceId), sleepMs(6000)])
               }
               openSession(item.sessionId)
@@ -1309,7 +1374,7 @@ body[data-ds-dark-theme] ::highlight(dsh-session-search-hit) {
               await Promise.race([ensureTurnLoaded(ctx, item.sessionId, seq), sleepMs(2600)])
               const primary = (item.hits && item.hits[0]) || null
               const outcome = await focusTurnAndHighlight(item.turn, text, item.title, {
-                slow: !sameWorkspace,
+                slow: !sameWorkspace || switchingSession,
                 kind: primary ? primary.kind : '',
               })
               if (ticket !== jumpTicket.current) return

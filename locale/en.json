@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session Search",
+    "description": "Cross-session message-level full-text search with a local SQLite FTS5 index, sidebar panel, turn jump, and in-chat match highlighting.",
+    "detail": "README.md"
+  }
+}

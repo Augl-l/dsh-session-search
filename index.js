@@ -273,8 +273,23 @@ export function apply(ctx) {
     if (typeof snapshot.eventCount === 'number' && typeof snapshot.sizeBytes === 'number') {
       return `c${snapshot.eventCount}:${snapshot.sizeBytes}`
     }
-    if (snapshot.revision !== undefined && snapshot.revision !== null) return `r${String(snapshot.revision)}`
+    if (snapshot.revision !== undefined && snapshot.revision !== null) {
+      return typeof snapshot.eventCount === 'number'
+        ? `r${String(snapshot.revision)}:${snapshot.eventCount}`
+        : `r${String(snapshot.revision)}`
+    }
     return ''
+  }
+
+  /**
+   * Subagent child runs and internal side conversations are not top-level
+   * sidebar rows in DSH 0.4+; keep only primary and rewind sessions.
+   */
+  function isSidebarSessionHeader(header) {
+    if (!header || typeof header !== 'object') return false
+    if (Number(header.delegationDepth) > 0) return false
+    if (typeof header.origin === 'string' && header.origin !== '' && header.origin !== 'rewind') return false
+    return true
   }
 
   async function listSessionMeta() {
@@ -287,7 +302,7 @@ export function apply(ctx) {
           header: (snapshot && snapshot.header) || {},
           stamp: stampOf(snapshot || {}),
         }))
-        .filter((item) => item.id)
+        .filter((item) => item.id && isSidebarSessionHeader(item.header))
     }
     const sessionQuery = safeGet('sessionQuery')
     if (sessionQuery && typeof sessionQuery.listSessions === 'function') {
@@ -296,9 +311,9 @@ export function apply(ctx) {
         .map((record) => ({
           id: record && record.header && typeof record.header.id === 'string' ? record.header.id : '',
           header: (record && record.header) || {},
-          stamp: '',
+          stamp: stampOf(record || {}),
         }))
-        .filter((item) => item.id)
+        .filter((item) => item.id && isSidebarSessionHeader(item.header))
     }
     throw new Error('sessionPersistence / sessionQuery 都不可用，无法读取会话日志')
   }
@@ -796,22 +811,42 @@ export function apply(ctx) {
    * (purely newest turn first).
    */
   /**
-   * Sessions not owned by any registered Workspace cannot be navigated to from
-   * the UI (opening them falls back to the workspace picker / a blank chat).
-   * The registry is the authority for ownership; without it, keep everything.
+   * Determine which indexed sessions can actually be opened in the UI.
+   * Archived sessions are excluded so they never consume top-page result slots.
+   * DSH 0.4+ allows opening ungrouped top-level sessions (those with a cwd outside
+   * every registered Workspace), while DSH 0.2 required Workspace membership.
    */
-  function ownedSessionIds() {
+  function sessionVisibility() {
     try {
       const registry = safeGet('workspaceRegistry')
-      if (!registry || typeof registry.list !== 'function') return null
-      const ids = new Set()
-      for (const workspace of registry.list()) {
-        for (const id of (workspace && workspace.sessionIds) || []) ids.add(String(id))
+      if (!registry || typeof registry.list !== 'function') {
+        return { noRegistry: true, owned: null, archived: null, allowUngrouped: true }
       }
-      return ids.size > 0 ? ids : null
+      const owned = new Set()
+      for (const workspace of registry.list()) {
+        for (const id of (workspace && workspace.sessionIds) || []) owned.add(String(id))
+      }
+      const rawArchived = registry.archivedSessionIds
+      const archived = Array.isArray(rawArchived) ? new Set(rawArchived.map((id) => String(id))) : null
+      const allowUngrouped = Boolean(archived !== null || safeGet('sessionSearch'))
+      return {
+        noRegistry: false,
+        owned: owned.size > 0 ? owned : null,
+        archived,
+        allowUngrouped,
+      }
     } catch {
-      return null
+      return { noRegistry: true, owned: null, archived: null, allowUngrouped: true }
     }
+  }
+
+  function isSessionOpenable(sessionId, cwd, visibility) {
+    if (visibility.noRegistry) return true
+    const id = String(sessionId)
+    if (visibility.archived && visibility.archived.has(id)) return false
+    if (visibility.owned && visibility.owned.has(id)) return true
+    if (visibility.allowUngrouped) return Boolean(cwd)
+    return !visibility.owned
   }
 
   let bm25Checked = false
@@ -1043,9 +1078,9 @@ export function apply(ctx) {
     const list = []
     let totalHits = 0
     let totalOccurrences = 0
-    const owned = ownedSessionIds()
+    const visibility = sessionVisibility()
     for (const bucket of byTurn.values()) {
-      if (owned && !owned.has(String(bucket.sessionId))) continue
+      if (!isSessionOpenable(bucket.sessionId, bucket.cwd, visibility)) continue
       const hits = [...bucket.groups.values()]
       hits.sort((a, b) => (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9) || a.time - b.time)
       const kindCounts = { user: 0, assistant: 0, tool: 0, reasoning: 0, system: 0 }
@@ -1213,13 +1248,16 @@ export function apply(ctx) {
         await ensureFresh()
         if (state.dbError) return json(res, 503, { ok: false, error: state.dbError })
         const limit = Math.min(Number(url.searchParams.get('limit')) || 30, 100)
+        const visibility = sessionVisibility()
         const rows = state.db
           .prepare(
             `SELECT id, project, cwd, title, created_at, updated_at, msg_count
                FROM sessions WHERE msg_count > 0
               ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
           )
-          .all(limit)
+          .all(Math.min(limit * 3, 300))
+          .filter((row) => isSessionOpenable(row.id, row.cwd, visibility))
+          .slice(0, limit)
         return json(res, 200, {
           ok: true,
           sessions: rows.map((row) => ({

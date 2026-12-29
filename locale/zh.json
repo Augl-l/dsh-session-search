@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话搜索",
+    "description": "跨会话消息级全文搜索：本地 SQLite FTS5 索引 + 侧栏搜索面板，首次启用自动建库。",
+    "detail": "README_CN.md"
+  }
+}
